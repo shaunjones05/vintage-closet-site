@@ -1,0 +1,18 @@
+{
+  "name": "ebay-proof",
+  "version": "1.0.0",
+  "description": "",
+  "main": "preview.js",
+  "scripts": {
+    "test": "node --test preview.test.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "fast-xml-parser": "^5.12.2",
+    "html-to-text": "^10.0.1"
+  },
+  "private": true
+}
