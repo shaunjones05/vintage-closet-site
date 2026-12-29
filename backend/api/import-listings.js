@@ -8,48 +8,16 @@ function setCors(res) {
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-import-password');
 }
 
-function decodeHtml(value = '') {
-  return value.replace(/&amp;/g, '&').replace(/&#x27;|&#39;/g, "'").replace(/&quot;/g, '"').replace(/<[^>]*>/g, '').trim();
-}
+const { parseVinted, listingId, meta } = require('../listing-parser');
 
-function meta(html, property) {
-  const escaped = property.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&');
-  for (const pattern of [new RegExp(`<meta[^>]+(?:property|name)=["']${escaped}["'][^>]+content=["']([^"']*)["'][^>]*>`, 'i'), new RegExp(`<meta[^>]+content=["']([^"']*)["'][^>]+(?:property|name)=["']${escaped}["'][^>]*>`, 'i')]) {
-    const found = html.match(pattern); if (found) return decodeHtml(found[1]);
-  }
-  return '';
-}
-
-function listingId(url) { const found = url.match(/\/items\/(\d+)/); if (!found) throw new Error('Vinted URL must include an item ID.'); return found[1]; }
-function extractImages(html) { return [...new Set([...html.matchAll(/https:\\?\/\\?\/images\d+\.vinted\.net[^"'\\\s<]+?\/f800\/[^"'\\\s<]+/g)].map((m) => m[0].replace(/\\u0026/g, '&').replace(/\\\//g, '/')))]; }
-function parseTextValue(html, testId, itemProp) {
-  // Vinted renders the label ("Size" / "Condition") before the actual value.
-  // Target the value container, and normalize escaped Next.js payload markup too.
-  const page = html.replace(/\\\\"/g, '"').replace(/\\u003c/g, '<').replace(/\\u003e/g, '>').replace(/\\u0026/g, '&');
-  const escapedTestId = testId.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&');
-  const escapedItemProp = itemProp.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&');
-  const patterns = [
-    new RegExp(`data-testid=["']${escapedTestId}["'][\\s\\S]{0,2500}?itemProp=["']${escapedItemProp}["'][^>]*>[\\s\\S]{0,600}?<span[^>]*>([^<]+)`, 'i'),
-    new RegExp(`data-testid=["']${escapedTestId}["'][\\s\\S]{0,2500}?web_ui__Text__bold[^>]*>([^<]+)`, 'i')
-  ];
-  for (const pattern of patterns) { const found = page.match(pattern); if (found) return decodeHtml(found[1]); }
-  return '';
-}
-
-async function fetchResponse(url, type) {
-  const response = await fetch(url, { headers: { 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36', accept: type === 'html' ? 'text/html,application/xhtml+xml' : 'image/avif,image/webp,image/*,*/*;q=0.8', 'accept-language': 'en-US,en;q=0.9' }, redirect: 'follow', signal: AbortSignal.timeout(type === 'html' ? 20000 : 30000) });
-  if (!response.ok) throw new Error(`Could not download ${type} (${response.status}).`); return response;
+async function fetchResponse(url, type, strict = false) {
+  const response = await fetch(url, { headers: { 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36', accept: type === 'html' ? 'text/html,application/xhtml+xml' : 'image/avif,image/webp,image/*,*/*;q=0.8', 'accept-language': 'en-US,en;q=0.9' }, redirect: strict ? 'error' : 'follow', signal: AbortSignal.timeout(type === 'html' ? 20000 : 30000) });
+  if (!response.ok) { if (type === 'html' && response.status === 403) throw new Error('The marketplace refused the server request (403). For Vinted, open your own listing and use the saved-page or manual draft option below.'); throw new Error(`Could not download ${type} (${response.status}).`); } return response;
 }
 
 async function scrapeVinted(sourceUrl) {
   const html = await (await fetchResponse(sourceUrl, 'html')).text();
-  const id = listingId(sourceUrl), name = meta(html, 'og:title').replace(/\s*\|\s*Vinted\s*$/i, ''), description = meta(html, 'og:description');
-  // Vinted currently serializes its page data with escaped JSON characters.
-  // Support both its normal JSON and escaped React payload variants.
-  const priceMatch = html.match(/"originalAskingAmount":\{"amount":"([\d.]+)"/) || html.match(/\\\"originalAskingAmount\\\":\{\\\"amount\\\":\\\"([\d.]+)\\\"/);
-  const price = Number(priceMatch?.[1]), images = extractImages(html);
-  if (!name || !Number.isFinite(price) || price <= 0 || !images.length) throw new Error('Vinted did not return the required title, price, or photos.');
-  return { id, name, description, price, images, size: parseTextValue(html, 'item-attributes-size', 'size'), condition: parseTextValue(html, 'item-attributes-status', 'status'), category: 'Jackets', platform: 'vinted' };
+  return parseVinted(html, sourceUrl);
 }
 
 async function scrapeDepop(sourceUrl) {
@@ -66,11 +34,25 @@ async function scrapeDepop(sourceUrl) {
   return { id, name, description, price, images, size: '', condition: '', category: 'Vintage Clothing', platform: 'depop' };
 }
 
+function validateVintedDraft(sourceUrl, draft) {
+  const text = (value, limit) => typeof value === 'string' ? value.trim().slice(0, limit) : '';
+  const name = text(draft?.name, 250), price = Number(draft?.price);
+  if (!name || !Number.isFinite(price) || price <= 0) throw new Error('Provide a listing title and a positive price.');
+  if (!Array.isArray(draft?.images) || !draft.images.length || draft.images.length > 20) throw new Error('Provide 1–20 Vinted photo URLs.');
+  const images = [...new Set(draft.images.map(value => {
+    const url = new URL(value);
+    if (url.protocol !== 'https:' || !/^images\d*\.vinted\.net$/i.test(url.hostname) || url.port || url.username || url.password) throw new Error('Only HTTPS Vinted image CDN URLs are accepted.');
+    return url.href;
+  }))];
+  return { id: listingId(sourceUrl), platform: 'vinted', name, price, images, description: text(draft.description, 12000), size: text(draft.size, 80), condition: text(draft.condition, 100), category: text(draft.category, 100) || 'Vintage Clothing', manual: true };
+}
+
 async function copyImages(supabase, listing) {
   const urls = [];
   for (const [index, imageUrl] of listing.images.entries()) {
-    const response = await fetchResponse(imageUrl, 'image'), bytes = Buffer.from(await response.arrayBuffer()), type = response.headers.get('content-type') || 'image/webp';
-    const ext = type.includes('png') ? 'png' : type.includes('jpeg') ? 'jpg' : 'webp', path = `${listing.platform || 'vinted'}/${listing.id}/${String(index + 1).padStart(2, '0')}.${ext}`;
+    const response = await fetchResponse(imageUrl, 'image', listing.manual === true), bytes = Buffer.from(await response.arrayBuffer()), type = response.headers.get('content-type') || 'image/webp';
+    if (!/^image\/(jpeg|png|webp|avif)(?:;|$)/i.test(type)) throw new Error('Photo '+(index+1)+' did not return a supported image.');
+    const ext = type.includes('avif') ? 'avif' : type.includes('png') ? 'png' : type.includes('jpeg') ? 'jpg' : 'webp', path = `${listing.platform || 'vinted'}/${listing.id}/${String(index + 1).padStart(2, '0')}.${ext}`;
     const { error } = await supabase.storage.from('product-images').upload(path, bytes, { contentType: type, upsert: true, cacheControl: '31536000' });
     if (error) throw new Error(`Storage upload failed for photo ${index + 1}: ${error.message}`);
     urls.push(supabase.storage.from('product-images').getPublicUrl(path).data.publicUrl);
@@ -105,10 +87,13 @@ module.exports = async (req, res) => {
   setCors(res); if (req.method === 'OPTIONS') return res.status(204).end(); if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
   if (!process.env.IMPORT_PASSWORD || req.headers['x-import-password'] !== process.env.IMPORT_PASSWORD) return res.status(401).json({ error: 'Invalid importer password.' });
   if (!process.env.SUPABASE_URL || !process.env.SUPABASE_SERVICE_ROLE_KEY) return res.status(500).json({ error: 'Supabase is not configured on this Vercel project.' });
-  const urls = [...new Set((req.body?.urls || []).map((url) => String(url).trim()).filter(Boolean))];
+  if (!Array.isArray(req.body?.urls)) return res.status(400).json({ error: 'Provide listing URLs.' });
+  const urls = [...new Set(req.body.urls.map((url) => String(url).trim()).filter(Boolean))];
   const mode = req.body?.mode === 'preview' ? 'preview' : req.body?.mode === 'refresh' ? 'refresh' : 'publish';
   if (!urls.length || urls.length > MAX_URLS || urls.some((url) => !/^https:\/\/(www\.)?(vinted\.com\/items\/\d+|depop\.com\/products\/)/i.test(url))) return res.status(400).json({ error: `Provide 1–${MAX_URLS} valid Vinted or Depop item URLs.` });
+  const manual = req.body?.draft;
+  if (manual && (urls.length !== 1 || mode === 'refresh' || !/^https:\/\/(www\.)?vinted\.com\/items\/\d+/i.test(urls[0]))) return res.status(400).json({ error: 'A manual draft requires one Vinted listing URL.' });
   const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY, { auth: { persistSession: false } }), results = [];
-  for (const url of urls) { try { const listing = /depop\.com/i.test(url) ? await scrapeDepop(url) : await scrapeVinted(url); results.push(mode === 'preview' ? { success: true, sourceUrl: url, draft: listing } : mode === 'refresh' ? { success: true, sourceUrl: url, ...(await refreshMetadata(supabase, listing, url)) } : { success: true, sourceUrl: url, ...(await publish(supabase, listing, url)) }); } catch (error) { results.push({ success: false, sourceUrl: url, error: error.message }); } }
+  for (const url of urls) { try { const listing = manual ? validateVintedDraft(url, manual) : /depop\.com/i.test(url) ? await scrapeDepop(url) : await scrapeVinted(url); results.push(mode === 'preview' ? { success: true, sourceUrl: url, draft: listing } : mode === 'refresh' ? { success: true, sourceUrl: url, ...(await refreshMetadata(supabase, listing, url)) } : { success: true, sourceUrl: url, ...(await publish(supabase, listing, url)) }); } catch (error) { results.push({ success: false, sourceUrl: url, error: error.message }); } }
   const success = results.filter((result) => result.success).length; return res.status(success === urls.length ? 201 : 207).json({ success, failed: urls.length - success, results });
 };
